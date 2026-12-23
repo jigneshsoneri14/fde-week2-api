@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="fde-week2-api", version="0.1.0")
@@ -18,7 +18,6 @@ class HealthEventIn(BaseModel):
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "events_stored": len(EVENTS)}
-
 
 @app.post("/events", status_code=201)
 def ingest_events(
@@ -48,3 +47,21 @@ def ingest_events(
     EVENTS.append(record)
     IDEMPOTENCY_STORE[idempotency_key] = {"hash": payload_hash, "response": record}
     return record
+
+@app.get("/events")
+def list_events(
+    service_name: str | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    filtered = EVENTS
+    if service_name:
+        filtered = [e for e in EVENTS if e["service_name"] == service_name]
+
+    page = filtered[offset : offset + limit]
+    return {
+        "total": len(filtered),
+        "limit": limit,
+        "offset": offset,
+        "items": page,
+    }
