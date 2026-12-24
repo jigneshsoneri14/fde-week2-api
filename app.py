@@ -1,13 +1,24 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="fde-week2-api", version="0.1.0")
+from db import (
+    count_events,
+    get_idempotent_record,
+    init_db,
+    insert_event_idempotent,
+    list_events_db,
+)
 
-IDEMPOTENCY_STORE: dict[str, dict] = {}
-EVENTS: list[dict] = []
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+app = FastAPI(title="fde-week2-api", version="0.1.0", lifespan=lifespan)
 
 class HealthEventIn(BaseModel):
     service_name: str = Field(min_length=1, max_length=100)
@@ -17,7 +28,8 @@ class HealthEventIn(BaseModel):
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "events_stored": len(EVENTS)}
+    return {"status": "ok", "events_stored": count_events()}
+
 
 @app.post("/events", status_code=201)
 def ingest_events(
@@ -28,25 +40,26 @@ def ingest_events(
         raise HTTPException(status_code=400, detail="Idempotency-Key header required")
 
     payload_hash = hashlib.sha256(
-        json.dumps(payload.model_dump(), sort_keys=True).encode("utf-8")
+        json.dumps(payload.model_dumps(), sort_keys=True).encode("utf-8")
     ).hexdigest()
 
-    existing = IDEMPOTENCY_STORE.get(idempotency_key)
+    existing = get_idempotent_record(idempotency_key)
     if existing:
-        if existing["hash"] != payload_hash:
-            raise HTTPException(status_code=409, detail="Idempotency-Key payload mismatch")
-        return existing["response"]
+        stored_hash, stored_response = existing
+        if stored_hash != payload_hash:
+            raise HTTPException(status_code=400, detail="Idempotency-Key payload mismatch")
+        return stored_response
+    
+    received_at = datetime.now(timezone.utc).isoformat()
+    return insert_event_idempotent(
+        idempotency_key=idempotency_key,
+        payload_hash=payload_hash,
+        service_name=payload.service_name,
+        status=payload.status,
+        latency_ms=payload.latency_ms,
+        received_at=received_at,
+    )
 
-    record = {
-        "id": len(EVENTS) + 1,
-        "service_name": payload.service_name,
-        "status": payload.status,
-        "latency_ms": payload.latency_ms,
-        "received_at": datetime.now(timezone.utc).isoformat(),
-    }
-    EVENTS.append(record)
-    IDEMPOTENCY_STORE[idempotency_key] = {"hash": payload_hash, "response": record}
-    return record
 
 @app.get("/events")
 def list_events(
@@ -54,14 +67,14 @@ def list_events(
     limit: int = Query(default=10, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
-    filtered = EVENTS
-    if service_name:
-        filtered = [e for e in EVENTS if e["service_name"] == service_name]
-
-    page = filtered[offset : offset + limit]
+    total, items = list_events_db(
+        service_name=service_name,
+        limit=limit,
+        offset=offset,
+    )
     return {
-        "total": len(filtered),
+        "total": total,
         "limit": limit,
         "offset": offset,
-        "items": page,
+        "items": items,
     }
